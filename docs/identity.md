@@ -50,6 +50,10 @@ secrets there). The default seed config lives in `identity/Middt.Identity/Seeds/
 | `JourneyLifetime` | 15 min | journeys older than this are unusable (the default journeys also time out after `PT15M`) |
 | `MaxJourneyAttempts` | 5 | wrong passwords/codes per journey before `failed` |
 | `EmailCodeLifetime` | 10 min | |
+| `AllowSeedPasswordsOutsideDevelopment` | false | outside Development the host refuses to start when the seed has user passwords (they bypass the password policy) or `development-only` client secrets |
+| `MaxEmailCodesPerAccount` | 10 | e-mail codes per account within `EmailCodeThrottleWindow`, across journeys; further requests behave like an unknown address |
+| `MaxEmailCodeFailuresPerAccount` | 10 | wrong e-mail codes per account within the window, across journeys; then every code is refused until it ends |
+| `EmailCodeThrottleWindow` | 15 min | counters live in `IDistributedCache` (Redis when configured, otherwise per process) |
 | `AdminRole` | `idp-admin` | seeded automatically |
 | `AllowRegistration` / `RequireConfirmedEmail` | `true` / `true` | |
 | `AuthenticatorIssuerName` | `Middt` | issuer shown in authenticator apps |

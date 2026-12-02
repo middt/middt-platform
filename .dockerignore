@@ -14,3 +14,8 @@ data
 docker-compose*.yml
 **/dist
 **/.angular
+# Local secrets never belong in a build context (images, layers and build cache would carry them).
+**/appsettings.Local.json
+.env
+.env.*
+!.env.example

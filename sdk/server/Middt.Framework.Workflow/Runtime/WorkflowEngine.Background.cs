@@ -60,7 +60,11 @@ public sealed partial class WorkflowEngine
         var state = definition.FindState(instance.State)!;
         var task = state.OnEntry[taskIndex];
         var before = JsonPath.ParseObject(instance.Data);
-        var run = new Run(definition, instance, (JsonObject)before.DeepClone(), new WorkflowUser { Name = job.RequestedBy ?? "system", IsSystem = true })
+        // The task runs as the user whose transition entered the state (stored with the job), not as the system:
+        // its role checks and cross-workflow access are those of a synchronous task.
+        var actor = ActorFrom(JsonPath.ParseObject(job.Payload)["actor"])
+            ?? new WorkflowUser { Name = job.RequestedBy ?? "system", IsSystem = true };
+        var run = new Run(definition, instance, (JsonObject)before.DeepClone(), actor)
         {
             IdempotencyScope = job.Id.ToString("N"),
         };
@@ -97,7 +101,7 @@ public sealed partial class WorkflowEngine
 
     private async Task ApplyBackgroundResultAsync(WorkflowJob job, Guid instanceId, JsonObject payload, CancellationToken cancellationToken)
     {
-        var actor = new WorkflowUser { Name = job.RequestedBy ?? "system", IsSystem = true };
+        var actor = ActorFrom(payload["actor"]) ?? new WorkflowUser { Name = job.RequestedBy ?? "system", IsSystem = true };
         var taskIndex = payload["taskIndex"]!.GetValue<int>();
         var result = (JsonObject)payload["result"]!;
         await RunClaimedAsync(instanceId, WorkflowInstanceStatus.Active, actor, async run =>
@@ -220,7 +224,7 @@ public sealed partial class WorkflowEngine
         }
 
         var job = NewJob(run.Instance, WorkflowJobKind.Task, BackgroundTransition, run.Instance.State, Now,
-            new JsonObject { ["taskIndex"] = taskIndex }.ToJsonString(), run.User.AuditName);
+            new JsonObject { ["taskIndex"] = taskIndex, ["actor"] = ActorNode(run.User) }.ToJsonString(), run.User.AuditName);
         run.NewJobs.Add(job);
         run.Instance.BackgroundTaskId = job.Id;
     }

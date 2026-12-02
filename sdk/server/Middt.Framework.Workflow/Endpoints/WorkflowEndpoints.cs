@@ -6,6 +6,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
 using Middt.Framework.Common.Model.Data;
 using Middt.Framework.Expressions;
 using Middt.Framework.Model.Workflow;
@@ -557,6 +558,34 @@ public static class WorkflowEndpoints
             }
         }
 
+        // Row level: an instance stream needs the same access as the instance itself, and events of owner-only
+        // workflows only reach the starter, the assignee and supervisors. Each check uses its own scope because the
+        // stream outlives a unit of work.
+        var scopes = http.RequestServices.GetRequiredService<IServiceScopeFactory>();
+        async Task<bool> CanAccessInstanceAsync(Guid id, string? wfKey)
+        {
+            await using var scope = scopes.CreateAsyncScope();
+            return await scope.ServiceProvider.GetRequiredService<WorkflowEngine>().CanAccessAsync(id, wfKey, user, ct);
+        }
+
+        bool IsOwnerOnly(string wfKey, int version)
+        {
+            try
+            {
+                return registry.Get(wfKey, version).InstanceAccess is { IsOwnerOnly: true };
+            }
+            catch (WorkflowNotFoundException)
+            {
+                // Unknown version: nothing says the rows are public.
+                return true;
+            }
+        }
+
+        if (instanceId is { } streamedInstance && !await CanAccessInstanceAsync(streamedInstance, string.IsNullOrWhiteSpace(workflow) ? null : workflow))
+        {
+            throw new WorkflowNotFoundException($"Instance '{streamedInstance}' does not exist.");
+        }
+
         http.Response.Headers.ContentType = "text/event-stream; charset=utf-8";
         http.Response.Headers.CacheControl = "no-cache";
         http.Response.Headers["X-Accel-Buffering"] = "no";
@@ -566,6 +595,11 @@ public static class WorkflowEndpoints
 
         await foreach (var ev in hub.SubscribeAsync(workflow, instanceId, CanAccessWorkflow, ct))
         {
+            if (!user.IsSystem && IsOwnerOnly(ev.Workflow, ev.WorkflowVersion) && !await CanAccessInstanceAsync(ev.InstanceId, null))
+            {
+                continue;
+            }
+
             var payload = System.Text.Json.JsonSerializer.Serialize(ev, WorkflowJson.Options);
             await http.Response.WriteAsync($"event: workflow-event\ndata: {payload}\n\n", ct);
             await http.Response.Body.FlushAsync(ct);

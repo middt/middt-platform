@@ -106,7 +106,10 @@ internal sealed class VerifyCredentialsOperation(UserManager<MiddtIdentityUser> 
         data[JourneyData.UserId] = user.Id;
         data[JourneyData.UserName] = user.UserName;
         data[JourneyData.DisplayName] = JourneyTask.NameOf(user);
-        data["mfaRequired"] = user.TwoFactorEnabled && !string.IsNullOrEmpty(await users.GetAuthenticatorKeyAsync(user));
+        // Fail closed: the flag alone decides. An authenticator key that cannot be read (lost Data Protection key
+        // ring) must not turn a two-factor account into a password-only one; the code step then fails until an
+        // administrator resets the user's MFA.
+        data["mfaRequired"] = user.TwoFactorEnabled;
     }
 
     private static readonly Lazy<string> DummyHash = new(() => new PasswordHasher<MiddtIdentityUser>().HashPassword(new MiddtIdentityUser(), JourneySecrets.NewSecret()));
@@ -289,6 +292,7 @@ internal sealed class SendEmailCodeOperation(
     UserManager<MiddtIdentityUser> users,
     IIdentityMessageSender sender,
     IOptions<MiddtIdentityOptions> options,
+    EmailCodeThrottle throttle,
     TimeProvider time) : IIdentityJourneyOperation
 {
     private const int MaxResends = 5;
@@ -320,6 +324,12 @@ internal sealed class SendEmailCodeOperation(
             email = user?.Email;
         }
 
+        // Over the per account limit: exactly the path of an unknown address (no mail, a hash no code matches).
+        if (user is not null && !await throttle.TryIssueAsync(user.Id, cancellationToken))
+        {
+            user = null;
+        }
+
         var code = JourneySecrets.NewNumericCode();
         var salt = JourneySecrets.NewSecret();
         // Unknown address: a hash nobody knows the code of – verification fails exactly like a wrong code.
@@ -342,7 +352,7 @@ internal sealed class SendEmailCodeOperation(
 /// <c>idp-verify-email-code</c>: compares <c>input.code</c> with the stored hash (constant time, expiry, single use). Sets
 /// <c>codeValid</c>; with config <c>confirmEmail: true</c> the user's e-mail is marked confirmed.
 /// </summary>
-internal sealed class VerifyEmailCodeOperation(UserManager<MiddtIdentityUser> users, IOptions<MiddtIdentityOptions> options, TimeProvider time) : IIdentityJourneyOperation
+internal sealed class VerifyEmailCodeOperation(UserManager<MiddtIdentityUser> users, IOptions<MiddtIdentityOptions> options, EmailCodeThrottle throttle, TimeProvider time) : IIdentityJourneyOperation
 {
     public async Task ExecuteAsync(WorkflowOperationContext context, CancellationToken cancellationToken)
     {
@@ -356,8 +366,16 @@ internal sealed class VerifyEmailCodeOperation(UserManager<MiddtIdentityUser> us
         var matches = JourneySecrets.HashEquals(JourneyTask.Text(data, JourneyData.CodeHash), JourneySecrets.Sha256(salt + ":" + code));
         var userId = JourneyTask.Text(data, JourneyData.CodeUserId);
 
-        if (!matches || expires < time.GetUtcNow() || userId is null)
+        // Wrong codes are counted per account, not only per journey: starting journey after journey must not give
+        // unlimited guesses. A blocked account gets the same answer as a wrong code.
+        var blocked = userId is not null && await throttle.IsBlockedAsync(userId, cancellationToken);
+        if (!matches || expires < time.GetUtcNow() || userId is null || blocked)
         {
+            if (userId is not null && !matches && !blocked)
+            {
+                await throttle.RegisterFailureAsync(userId, cancellationToken);
+            }
+
             JourneyTask.Fail(data, JourneyTexts.InvalidEmailCode, options.Value);
             return;
         }

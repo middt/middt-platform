@@ -737,6 +737,13 @@ public sealed class WorkflowTaskRegistry(IOptions<MiddtWorkflowOptions> options)
 
 internal static class WorkflowDefinitionValidator
 {
+    /// <summary>Workflow keys end up in SQL identifiers, partition names and URLs, so the character set is closed.</summary>
+    internal static bool IsValidKey(string? key) =>
+        !string.IsNullOrEmpty(key)
+        && key.Length <= 128
+        && char.IsAsciiLetterOrDigit(key[0])
+        && key.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
+
     public static IEnumerable<string> Validate(
         WorkflowDefinition wf,
         WorkflowExpressionEngine expressions,
@@ -744,6 +751,12 @@ internal static class WorkflowDefinitionValidator
         IServiceProvider services,
         Func<string, bool> workflowExists)
     {
+        // The key names partitions and indexes (generated DDL) and is part of every route: plain characters only.
+        if (!IsValidKey(wf.Key))
+        {
+            yield return "key must start with a letter or digit and contain only letters, digits, '.', '_' and '-' (max 128 characters).";
+        }
+
         foreach (var error in ValidateViews(wf))
         {
             yield return error;
@@ -754,6 +767,20 @@ internal static class WorkflowDefinitionValidator
             foreach (var error in Safely(() => JsonSchemaValidator.CheckSchema(dataSchema)))
             {
                 yield return $"dataSchema {error}";
+            }
+
+            if (dataSchema["properties"] is JsonObject dataProperties)
+            {
+                foreach (var (name, property) in dataProperties)
+                {
+                    if (property is JsonObject propertySchema
+                        && propertySchema[JsonSchemaValidator.IndexKeyword] is JsonValue index
+                        && index.GetValueKind() == JsonValueKind.True
+                        && !WorkflowPartitionManager.IsSafeIndexProperty(name))
+                    {
+                        yield return $"dataSchema property '{name}' cannot use {JsonSchemaValidator.IndexKeyword}: indexed property names must be plain identifiers (letters, digits, '_').";
+                    }
+                }
             }
         }
 
