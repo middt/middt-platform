@@ -207,6 +207,13 @@ public sealed class WorkflowInstanceDataQuery(WorkflowDbContext db, WorkflowRegi
             var (sqlConditions, unsupportedData, createdFromUtc, createdToUtc) = WorkflowPartitionManager.ClassifyDataFilters(rawDataFilters, projectedSchema, rawSchema);
             activeSqlConditions = sqlConditions;
             unsupportedFilters.AddRange(unsupportedData);
+
+            // Without a schema (cross-workflow "WorkflowInstance" list) nothing says which fields are masked or
+            // role-restricted, and a filter on them would be a search oracle over other workflows' data.
+            if (rawSchema is null && sqlConditions.Count > 0 && !WorkflowUser.From(user).IsSystem)
+            {
+                unsupportedFilters.AddRange(sqlConditions.Select(c => c.Property));
+            }
             if (sqlConditions.Count > 0 || createdFromUtc is not null || createdToUtc is not null)
             {
                 query = WorkflowPartitionManager.ApplySqlDataFilters(query, db, options?.Value.Schema, workflowKey, sqlConditions, createdFromUtc, createdToUtc);
@@ -239,7 +246,8 @@ public sealed class WorkflowInstanceDataQuery(WorkflowDbContext db, WorkflowRegi
         }
         else
         {
-            if (!WorkflowPartitionManager.IsPropertySortableAndUnmasked(sortProperty!, projectedSchema, rawSchema))
+            if ((rawSchema is null && !WorkflowUser.From(user).IsSystem)
+                || !WorkflowPartitionManager.IsPropertySortableAndUnmasked(sortProperty!, projectedSchema, rawSchema))
             {
                 return new BaseResponseDataModel<List<JsonObject>>
                 {
@@ -329,7 +337,14 @@ public sealed class WorkflowInstanceDataQuery(WorkflowDbContext db, WorkflowRegi
             return new BaseResponseDataModel<JsonObject> { Result = ResultEnum.Error, Count = 0, Data = null };
         }
 
+        // The SQL filter is per workflow key; the row's own definition version decides (roles + instanceAccess).
         var definition = TryGetDefinition(row.WorkflowKey, row.WorkflowVersion);
+        var wfUser = WorkflowUser.From(user);
+        if (!wfUser.IsSystem && (definition is null || !CanReadInstance(definition, row, wfUser)))
+        {
+            return new BaseResponseDataModel<JsonObject> { Result = ResultEnum.Error, Count = 0, Data = null };
+        }
+
         var match = FlattenInstance(row, definition, user);
 
         return new BaseResponseDataModel<JsonObject>
@@ -377,10 +392,46 @@ public sealed class WorkflowInstanceDataQuery(WorkflowDbContext db, WorkflowRegi
                     && (allVersions.Contains(i.WorkflowVersion) || (ownerVersions.Contains(i.WorkflowVersion) && i.StartedBy == owner)));
             }
 
-            return query.Where(i => i.WorkflowKey == workflowKey);
+            // No registered definition: nothing states who may read these rows.
+            return wfUser.IsSystem ? query.Where(i => i.WorkflowKey == workflowKey) : null;
         }
 
-        return query;
+        if (wfUser.IsSystem)
+        {
+            return query;
+        }
+
+        // Cross-workflow list ("WorkflowInstance"): the same rules as the per-workflow branch, applied per key in SQL
+        // so counts and pages never include rows of workflows the caller cannot read.
+        var fullKeys = new List<string>();
+        var ownerKeys = new List<string>();
+        foreach (var key in registry.Latest.Select(d => d.Key).Distinct(StringComparer.Ordinal))
+        {
+            var versions = TryGetVersions(key);
+            var readable = versions.Where(d => d.Roles.Count == 0 || d.Roles.Any(wfUser.IsInRole)).ToArray();
+            if (readable.Length == 0)
+            {
+                continue;
+            }
+
+            if (readable.Length == versions.Count && readable.All(d => CanSeeAllInstances(d, wfUser)))
+            {
+                fullKeys.Add(key);
+            }
+            else
+            {
+                // Mixed versions: only the caller's own rows in SQL; ProjectRows re-checks each row's version.
+                ownerKeys.Add(key);
+            }
+        }
+
+        if (fullKeys.Count == 0 && ownerKeys.Count == 0)
+        {
+            return null;
+        }
+
+        var ownerName = wfUser.AuditName;
+        return query.Where(i => fullKeys.Contains(i.WorkflowKey) || (ownerKeys.Contains(i.WorkflowKey) && i.StartedBy == ownerName));
     }
 
     private List<JsonObject> ProjectRows(List<WorkflowInstance> rows, ClaimsPrincipal user)
@@ -390,7 +441,7 @@ public sealed class WorkflowInstanceDataQuery(WorkflowDbContext db, WorkflowRegi
         foreach (var row in rows)
         {
             var definition = TryGetDefinition(row.WorkflowKey, row.WorkflowVersion);
-            if (definition is not null && !CanReadInstance(definition, row, wfUser))
+            if (!wfUser.IsSystem && (definition is null || !CanReadInstance(definition, row, wfUser)))
             {
                 continue;
             }

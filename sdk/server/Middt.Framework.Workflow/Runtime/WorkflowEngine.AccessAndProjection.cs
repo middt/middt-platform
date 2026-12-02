@@ -324,25 +324,10 @@ public sealed partial class WorkflowEngine
             {
                 return false;
             }
-
-            if (isAssignee)
-            {
-                if (transition.DenyRoles.Count > 0 && transition.DenyRoles.Any(r => MatchesRoleEntry(r, definition, instance, data, user)))
-                {
-                    return false;
-                }
-
-                if (CanExecuteIgnoringAssignee(transition, definition, instance, data, user))
-                {
-                    return true;
-                }
-
-                var isStrictlyActorBound = transition.Roles.Count > 0
-                    && transition.Roles.All(r => r is "$starter" or "$owner" or "$previousUser");
-                return !isStrictlyActorBound;
-            }
         }
 
+        // An assignment narrows who may act, it never widens it: the assignee (and a supervisor) still needs the
+        // transition's own roles. A transition meant for whoever holds the task lists "$assignee" in its roles.
         return CanExecuteIgnoringAssignee(transition, definition, instance, data, user);
     }
 
@@ -508,6 +493,24 @@ public sealed partial class WorkflowEngine
     }
 
     /// <summary>Loads the instance and applies the read checks (roles, owner mode, expected workflow → 403/404).</summary>
+    /// <summary>
+    /// True when <paramref name="user"/> may read instance <paramref name="id"/>: the same roles + <c>instanceAccess</c>
+    /// check as every instance endpoint, for callers that only need the answer (event streams).
+    /// </summary>
+    public async Task<bool> CanAccessAsync(Guid id, string? workflow, WorkflowUser user, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(user);
+        try
+        {
+            await FindAccessibleAsync(id, workflow, user, cancellationToken);
+            return true;
+        }
+        catch (WorkflowException)
+        {
+            return false;
+        }
+    }
+
     private async Task<WorkflowInstance> FindAccessibleAsync(Guid id, string? workflow, WorkflowUser user, CancellationToken cancellationToken)
     {
         var instance = await FindAsync(id, cancellationToken);
@@ -619,6 +622,7 @@ public sealed partial class WorkflowEngine
             : [];
 
         var projectedData = JsonSchemaValidator.ProjectData(data, definition.DataSchema, user);
+        var visibleRuns = VisibleAgentRuns(agentRuns, definition, user);
 
         string? pendingTransitionKey = null;
         JsonObject? pendingInputModel = null;
@@ -707,10 +711,56 @@ public sealed partial class WorkflowEngine
             CompletedAt = instance.CompletedAt,
             AvailableTransitions = available,
             ScheduledTransitions = scheduled,
-            Agents = agentsObj,
-            AgentRuns = agentRuns ?? [],
-            ToolCalls = agentRuns is { Count: > 0 } ? [.. agentRuns.SelectMany(r => r.ToolCalls)] : [],
+            Agents = ReferenceEquals(visibleRuns, agentRuns) ? agentsObj : BuildAgentsScope(visibleRuns).Agents,
+            AgentRuns = visibleRuns is null ? [] : [.. visibleRuns],
+            ToolCalls = visibleRuns is { Count: > 0 } ? [.. visibleRuns.SelectMany(r => r.ToolCalls)] : [],
         };
+    }
+
+    /// <summary>
+    /// Agent runs as <paramref name="user"/> may see them. Outputs, tool arguments and tool results are raw copies of
+    /// instance data that the <c>dataSchema</c> projection (<c>x-roles</c> / <c>x-mask</c>) cannot reach field by
+    /// field: a caller for whom the schema hides or masks anything gets the runs without those payloads.
+    /// </summary>
+    internal static IReadOnlyList<WorkflowAgentRunModel>? VisibleAgentRuns(IReadOnlyList<WorkflowAgentRunModel>? runs, WorkflowDefinition definition, WorkflowUser user)
+    {
+        if (runs is not { Count: > 0 } || !JsonSchemaValidator.RestrictsFieldsFor(definition.DataSchema, user))
+        {
+            return runs;
+        }
+
+        return [.. runs.Select(run => new WorkflowAgentRunModel
+        {
+            Id = run.Id,
+            State = run.State,
+            TransitionKey = run.TransitionKey,
+            TaskKey = run.TaskKey,
+            AgentName = run.AgentName,
+            Mode = run.Mode,
+            SelectedTransition = run.SelectedTransition,
+            AllowedTransitions = run.AllowedTransitions,
+            ResponseId = run.ResponseId,
+            FinishReason = run.FinishReason,
+            InputTokens = run.InputTokens,
+            OutputTokens = run.OutputTokens,
+            TotalTokens = run.TotalTokens,
+            ToolCallCount = run.ToolCallCount,
+            Output = null,
+            CreatedAt = run.CreatedAt,
+            ToolCalls = [.. run.ToolCalls.Select(call => new WorkflowAgentToolCallModel
+            {
+                Id = call.Id,
+                RunId = call.RunId,
+                AgentName = call.AgentName,
+                TaskKey = call.TaskKey,
+                CallId = call.CallId,
+                Name = call.Name,
+                Arguments = null,
+                Result = null,
+                Order = call.Order,
+                CreatedAt = call.CreatedAt,
+            })],
+        })];
     }
 
     private static JsonObject? EnsureEditableProperties(JsonObject? schema, JsonObject? sample)

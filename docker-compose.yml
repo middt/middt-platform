@@ -1,4 +1,7 @@
 # Full-stack Docker Compose environment for the Middt demo.
+# NOT a deployment template: every service runs with ASPNETCORE_ENVIRONMENT=Development (developer error pages,
+# development signing keys, non-Secure cookies, an anonymous /dev/mailbox) and the identity seed creates demo users
+# with well-known passwords. All ports are therefore bound to 127.0.0.1.
 #   docker compose up --build   → Blazor UI: http://localhost:8080   Angular UI: http://localhost:8081
 #                                 Identity provider (login, /admin): http://localhost:8083   API docs: http://127.0.0.1:8180/scalar
 #                                 OpenObserve (logs, metrics, traces): http://127.0.0.1:5180
@@ -30,7 +33,8 @@ services:
       Bff__Oidc__ClientId: middt-blazor
       Bff__Oidc__ClientSecret: *blazor-client-secret
     ports:
-      - "8080:8080"
+      # Demo stack (Development settings, demo users): reachable from this machine only.
+      - "127.0.0.1:8080:8080"
     networks:
       backend:
         # Fixed address: the API trusts X-Forwarded-For only from the two BFFs (see ForwardedHeaders__KnownProxies).
@@ -60,7 +64,7 @@ services:
       Bff__Oidc__ClientId: middt-angular
       Bff__Oidc__ClientSecret: *angular-client-secret
     ports:
-      - "8081:8080"
+      - "127.0.0.1:8081:8080"
     networks:
       backend:
         ipv4_address: 172.29.0.251
@@ -159,7 +163,9 @@ services:
       # Development signing keys (see the Dockerfile): survive container recreation.
       - identity-keys:/home/app/.dotnet/corefx/cryptography/x509stores
     ports:
-      - "8083:8080"
+      # Development mode exposes /dev/mailbox (every reset and confirmation code) and the seed has demo users:
+      # never publish this port beyond the local machine.
+      - "127.0.0.1:8083:8080"
     networks: [backend]
     depends_on:
       db_server:

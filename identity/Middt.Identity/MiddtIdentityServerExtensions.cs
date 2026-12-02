@@ -102,6 +102,9 @@ public static class MiddtIdentityServerExtensions
 
         services.TryAddSingleton<DevelopmentMailbox>();
         services.TryAddSingleton<IIdentityMessageSender>(sp => sp.GetRequiredService<DevelopmentMailbox>());
+        // Counters of the per account e-mail code limits; a host that registers a shared cache (Redis) wins.
+        services.AddDistributedMemoryCache();
+        services.TryAddSingleton<EmailCodeThrottle>();
         services.AddScoped<IAuthJourneyService, AuthJourneyService>();
         services.AddHostedService<IdentitySeeder>();
         return builder;

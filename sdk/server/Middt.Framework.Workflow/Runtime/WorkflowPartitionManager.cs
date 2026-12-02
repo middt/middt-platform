@@ -25,9 +25,20 @@ public static class WorkflowPartitionManager
             return "Default";
         }
 
-        var parts = workflowKey.Split(['-', '_', '.'], StringSplitOptions.RemoveEmptyEntries);
-        return string.Concat(parts.Select(s => char.ToUpperInvariant(s[0]) + (s.Length > 1 ? s[1..] : string.Empty)));
+        // The suffix is interpolated into DDL identifiers and literals: keep ASCII letters and digits only, so a
+        // workflow key can never carry quotes or statement separators into the generated SQL.
+        var parts = workflowKey.Split(['-', '_', '.'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(s => new string([.. s.Where(char.IsAsciiLetterOrDigit)]))
+            .Where(s => s.Length > 0);
+        var suffix = string.Concat(parts.Select(s => char.ToUpperInvariant(s[0]) + (s.Length > 1 ? s[1..] : string.Empty)));
+        return suffix.Length == 0 ? "Default" : suffix;
     }
+
+    /// <summary>
+    /// True when <paramref name="name"/> can be embedded in generated index DDL (<c>"Data"->>'name'</c>): a plain
+    /// identifier. Anything else (quotes, spaces, punctuation) is never indexed.
+    /// </summary>
+    internal static bool IsSafeIndexProperty(string name) => SafeIdRegex.IsMatch(name);
 
     /// <summary>
     /// Creates the 5 root partitioned tables in PostgreSQL if they do not exist yet.
@@ -752,6 +763,12 @@ public static class WorkflowPartitionManager
             foreach (var (propName, propVal) in dataProps)
             {
                 if (propVal is not JsonObject propObj || !seen.Add(propName))
+                {
+                    continue;
+                }
+
+                // The name is interpolated into index DDL: only plain identifiers qualify (see the validator).
+                if (!IsSafeIndexProperty(propName))
                 {
                     continue;
                 }

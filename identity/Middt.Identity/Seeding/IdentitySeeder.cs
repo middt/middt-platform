@@ -30,6 +30,11 @@ internal sealed partial class IdentitySeeder(
             LogDevelopmentMailbox(logger);
         }
 
+        if (!environment.IsDevelopment() && ProductionSeedErrors(options.Value) is { Count: > 0 } seedErrors)
+        {
+            throw new InvalidOperationException("The identity seed is not safe outside Development: " + string.Join(" ", seedErrors));
+        }
+
         var db = services.GetService<Middt.Framework.Workflow.Persistence.WorkflowDbContext>();
         var isPostgres = db?.Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase) == true;
         const string lockKey = "middt_identity_seeder";
@@ -70,6 +75,29 @@ internal sealed partial class IdentitySeeder(
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    /// <summary>
+    /// What makes a seed a demo seed: user passwords (they bypass the password policy) and the placeholder client
+    /// secrets of the sample files. A demo seed that reaches another environment would create well-known accounts.
+    /// </summary>
+    internal static List<string> ProductionSeedErrors(MiddtIdentityOptions options)
+    {
+        var errors = new List<string>();
+        if (!options.AllowSeedPasswordsOutsideDevelopment)
+        {
+            foreach (var user in options.Seed.Users.Where(u => !string.IsNullOrEmpty(u.Password)))
+            {
+                errors.Add($"Seed user '{user.UserName}' has a password; set {nameof(MiddtIdentityOptions.AllowSeedPasswordsOutsideDevelopment)} to bootstrap an account on purpose.");
+            }
+        }
+
+        foreach (var client in options.Seed.Clients.Where(c => c.ClientSecret?.Contains("development-only", StringComparison.OrdinalIgnoreCase) == true))
+        {
+            errors.Add($"Seed client '{client.ClientId}' uses a development-only placeholder secret.");
+        }
+
+        return errors;
+    }
 
     private async Task SeedRolesAsync(RoleManager<IdentityRole> roles, MiddtIdentitySeed seed)
     {

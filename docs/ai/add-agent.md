@@ -46,8 +46,8 @@ Agents, tools and MCP servers are JSON files under `demo/Middt.Demo.Workflows/Ag
    /api/agents/{name}`, `/tools/{name}`, `/mcp-servers/{name}` edit single items (also from the studio at `/agent-admin`:
    `AgentDesigner.razor` / `MiddtAgentDesignerComponent`); `POST /api/agents/test` (`{ agent | definition, prompt,
    data }`) runs a dry playground turn. `GET /api/agents` lists agents, `GET /api/agents/catalog` the whole catalog plus
-   `provider`, `defaultModelId`, `hasExternalApiKey` – both only need authentication, so instructions are visible to
-   every signed-in user. Hosts without HTTP deployment load the folders with
+   `provider`, `defaultModelId`, `hasExternalApiKey` – both need `ui-admin` / `idp-admin` like the writes (definitions
+   carry instructions, internal endpoints and static request headers). Hosts without HTTP deployment load the folders with
    `AddMiddtAgents(configuration, o => o.AddAgentsFromDirectory("Agents"))` (`AddToolsFromDirectory`,
    `AddMcpServersFromDirectory`).
 6. **Verify**: `dotnet test --project tests/Middt.Framework.Tests -- --filter-class "*Agent*"` (`tests/…/Agents`) and run

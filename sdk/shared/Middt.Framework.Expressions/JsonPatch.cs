@@ -157,8 +157,14 @@ public static class JsonPatch
             throw new JsonPatchException(string.Join(" ", errors));
         }
 
+        if (patch.Count > MaxOperations)
+        {
+            throw new JsonPatchException($"a JSON Patch may contain at most {MaxOperations} operations.");
+        }
+
         removed = [];
         var working = document.DeepClone();
+        long copiedNodes = 0;
         for (var i = 0; i < patch.Count; i++)
         {
             var operation = (JsonObject)patch[i]!;
@@ -170,6 +176,7 @@ public static class JsonPatch
                 switch (op)
                 {
                     case "add":
+                        EnsureDepth(path, operation["value"]);
                         Add(working, path, operation["value"]?.DeepClone());
                         break;
                     case "remove":
@@ -182,6 +189,7 @@ public static class JsonPatch
 
                         break;
                     case "replace":
+                        EnsureDepth(path, operation["value"]);
                         Replace(working, path, operation["value"]?.DeepClone());
                         break;
                     case "move":
@@ -192,11 +200,23 @@ public static class JsonPatch
                         }
 
                         var moved = Get(working, from);
+                        EnsureDepth(path, moved);
                         Remove(working, from);
                         Add(working, path, moved?.DeepClone());
                         break;
                     case "copy":
-                        Add(working, path, Get(working, Parse(Text(operation, "from")!))?.DeepClone());
+                        // "copy" is the only operation that grows the document beyond the size of the request: a few
+                        // copies of a value into itself double it every time. The total is bounded.
+                        var source = Get(working, Parse(Text(operation, "from")!));
+                        var (sourceNodes, _) = Measure(source);
+                        copiedNodes += sourceNodes;
+                        if (copiedNodes > MaxCopiedNodes)
+                        {
+                            throw new JsonPatchException($"the patch copies more than {MaxCopiedNodes} values.");
+                        }
+
+                        EnsureDepth(path, source);
+                        Add(working, path, source?.DeepClone());
                         break;
                     case "test":
                         if (!JsonNode.DeepEquals(Get(working, path), operation["value"]))
@@ -234,6 +254,57 @@ public static class JsonPatch
     }
 
     // ───────────────────────────── strict helpers ─────────────────────────────
+
+    /// <summary>Most operations of one client patch (<see cref="ApplyStrict(JsonNode, JsonArray, out JsonArray)"/>).</summary>
+    public const int MaxOperations = 1000;
+
+    /// <summary>Most values (objects, arrays and scalars) all <c>copy</c> operations of one client patch may duplicate.</summary>
+    public const int MaxCopiedNodes = 100_000;
+
+    /// <summary>Deepest nesting a client patch may produce (the default depth limit of System.Text.Json).</summary>
+    public const int MaxDepth = 64;
+
+    private static void EnsureDepth(List<string> path, JsonNode? value)
+    {
+        if (path.Count + Measure(value).Depth > MaxDepth)
+        {
+            throw new JsonPatchException($"the result would be nested deeper than {MaxDepth} levels.");
+        }
+    }
+
+    /// <summary>Number of values in <paramref name="node"/> and its nesting depth; iterative, so depth cannot overflow the stack.</summary>
+    private static (long Nodes, int Depth) Measure(JsonNode? node)
+    {
+        long nodes = 0;
+        var depth = 0;
+        var pending = new Stack<(JsonNode? Node, int Level)>();
+        pending.Push((node, 1));
+        while (pending.Count > 0)
+        {
+            var (current, level) = pending.Pop();
+            nodes++;
+            depth = Math.Max(depth, level);
+            switch (current)
+            {
+                case JsonObject obj:
+                    foreach (var (_, child) in obj)
+                    {
+                        pending.Push((child, level + 1));
+                    }
+
+                    break;
+                case JsonArray array:
+                    foreach (var child in array)
+                    {
+                        pending.Push((child, level + 1));
+                    }
+
+                    break;
+            }
+        }
+
+        return (nodes, depth);
+    }
 
     private static JsonNode? Get(JsonNode root, List<string> path)
     {

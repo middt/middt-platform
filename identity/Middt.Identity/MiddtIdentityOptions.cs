@@ -46,6 +46,29 @@ public sealed class MiddtIdentityOptions
     /// <summary>Validity of e-mail verification codes.</summary>
     public TimeSpan EmailCodeLifetime { get; set; } = TimeSpan.FromMinutes(10);
 
+    /// <summary>
+    /// E-mail codes sent to one account within <see cref="EmailCodeThrottleWindow"/>, across all journeys. Further
+    /// requests behave like a request for an unknown address (nothing is sent, no code can match).
+    /// </summary>
+    public int MaxEmailCodesPerAccount { get; set; } = 10;
+
+    /// <summary>
+    /// Wrong e-mail codes for one account within <see cref="EmailCodeThrottleWindow"/>, across all journeys, before
+    /// every code of that account is refused until the window ends (a 6 digit code must not be guessable by starting
+    /// journey after journey).
+    /// </summary>
+    public int MaxEmailCodeFailuresPerAccount { get; set; } = 10;
+
+    /// <summary>Window of the per account e-mail code limits.</summary>
+    public TimeSpan EmailCodeThrottleWindow { get; set; } = TimeSpan.FromMinutes(15);
+
+    /// <summary>
+    /// Seeded user passwords skip the password policy and usually come from a demo file, so outside Development the
+    /// host refuses to start when <see cref="Seed"/> contains one. Set this to bootstrap the first administrator on
+    /// purpose (and change that password afterwards).
+    /// </summary>
+    public bool AllowSeedPasswordsOutsideDevelopment { get; set; }
+
     /// <summary>Role required for the administration UI.</summary>
     public string AdminRole { get; set; } = MiddtIdentityDefaults.AdminRole;
 

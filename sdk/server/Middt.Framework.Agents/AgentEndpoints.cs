@@ -59,14 +59,26 @@ public static class AgentEndpoints
             group.RequireAuthorization();
         }
 
-        group.MapGet("", (IMiddtAgentRegistry registry) =>
+        // Agent definitions carry system prompts, internal tool/MCP endpoints and static request headers (API keys):
+        // reading the catalog is as privileged as writing it.
+        group.MapGet("", IResult (IMiddtAgentRegistry registry, ClaimsPrincipal principal) =>
         {
+            if (requireAuthorization && !IsAdmin(WorkflowUser.From(principal)))
+            {
+                return ForbiddenResult("Only administrators can read the AI agent catalog.");
+            }
+
             var items = registry.GetAllDefinitions().OrderBy(a => a.Name, StringComparer.Ordinal).ToList();
-            return BaseResponseDataModel<List<AgentDefinition>>.Success(items, items.Count);
+            return Results.Ok(BaseResponseDataModel<List<AgentDefinition>>.Success(items, items.Count));
         }).WithName("ListAgents");
 
-        group.MapGet("catalog", (IMiddtAgentRegistry registry, IMiddtMcpClient mcpClient) =>
+        group.MapGet("catalog", IResult (IMiddtAgentRegistry registry, IMiddtMcpClient mcpClient, ClaimsPrincipal principal) =>
         {
+            if (requireAuthorization && !IsAdmin(WorkflowUser.From(principal)))
+            {
+                return ForbiddenResult("Only administrators can read the AI agent catalog.");
+            }
+
             var exported = registry is MiddtAgentRegistry concrete
                 ? concrete.ExportCatalog()
                 : new AgentCatalogFile
@@ -88,7 +100,7 @@ public static class AgentEndpoints
                 dto.HasExternalApiKey = concreteRegistry.HasExternalProvider;
             }
 
-            return BaseResponseDataModel<AgentCatalogModel>.Success(dto, dto.Agents.Count);
+            return Results.Ok(BaseResponseDataModel<AgentCatalogModel>.Success(dto, dto.Agents.Count));
         }).WithName("GetAgentCatalog");
 
         group.MapPost("catalog", async (

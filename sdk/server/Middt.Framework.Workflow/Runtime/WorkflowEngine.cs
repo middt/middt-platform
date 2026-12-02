@@ -232,7 +232,7 @@ public sealed partial class WorkflowEngine(
                 throw new WorkflowValidationException(["Transitions with a jsonPatch input cannot run asynchronously (a failed patch must reach the caller)."]);
             }
 
-            db.Jobs.Add(NewJob(snapshot, WorkflowJobKind.Transition, transitionKey, snapshot.State, Now, input?.ToJsonString(), user.AuditName));
+            db.Jobs.Add(NewJob(snapshot, WorkflowJobKind.Transition, transitionKey, snapshot.State, Now, QueuedPayload(input, user), user.AuditName));
             await db.SaveChangesAsync(cancellationToken);
             await jobNotifier.NotifyAsync(db, cancellationToken);
             return await ToModelAsync(snapshot, user, cancellationToken);
@@ -510,12 +510,28 @@ public sealed partial class WorkflowEngine(
                     return JobOutcome.Done;
 
                 case WorkflowJobKind.Transition:
-                    await RunClaimedAsync(instance.Id, WorkflowInstanceStatus.Active, actor, run =>
+                    // The request runs as the user who made it (identity and roles travel in the payload), so its
+                    // tasks, rules and cross-workflow access see the same caller as a synchronous transition.
+                    var (queuedInput, queuedActor) = ReadQueuedPayload(job);
+                    var transitionActor = queuedActor ?? actor;
+                    await RunClaimedAsync(instance.Id, WorkflowInstanceStatus.Active, transitionActor, run =>
                     {
-                        var transition = ResolveTransition(run.Definition, run.Instance, job.TransitionKey!)
+                        // The caller was authorised for this transition in the state the request was made in
+                        // (job.State). A transition with the same key in another state has its own roles and input
+                        // schema, so a queued request never follows the instance there.
+                        var transition = (string.Equals(run.Instance.State, job.State, StringComparison.Ordinal)
+                                ? ResolveTransition(run.Definition, run.Instance, job.TransitionKey!)
+                                : null)
                             ?? throw new WorkflowConflictException($"Transition '{job.TransitionKey}' is not available in state '{run.Instance.State}'.");
-                        return ExecuteChainAsync(run, transition, JobInput(job), nameof(TriggerType.Manual), cancellationToken);
-                    }, cancellationToken, (job.TransitionKey!, JobInput(job)), instance.Status == WorkflowInstanceStatus.Active ? instance : null);
+
+                        // Assignment or data may have changed since the request was queued.
+                        if (!CanExecute(transition, run.Definition, run.Instance, run.Data, transitionActor))
+                        {
+                            throw new WorkflowConflictException($"Transition '{job.TransitionKey}' is no longer available to '{transitionActor.AuditName}'.");
+                        }
+
+                        return ExecuteChainAsync(run, transition, queuedInput, nameof(TriggerType.Manual), cancellationToken);
+                    }, cancellationToken, (job.TransitionKey!, queuedInput), instance.Status == WorkflowInstanceStatus.Active ? instance : null);
                     return JobOutcome.Done;
 
                 case WorkflowJobKind.ResumeParent:
@@ -537,7 +553,48 @@ public sealed partial class WorkflowEngine(
         }
     }
 
-    private static JsonObject? JobInput(WorkflowJob job) => JsonPath.ParseObject(job.Payload) is { Count: > 0 } input ? input : null;
+    private const string QueuedEnvelope = "$queued";
+
+    /// <summary>The caller of a deferred request (queued transition, background task) as stored in the job payload; null for system actors.</summary>
+    private static JsonObject? ActorNode(WorkflowUser user) => user.IsSystem
+        ? null
+        : new JsonObject
+        {
+            ["id"] = user.Id,
+            ["name"] = user.Name,
+            ["roles"] = new JsonArray([.. user.Roles.Select(r => (JsonNode?)JsonValue.Create(r))]),
+        };
+
+    /// <summary>
+    /// The stored caller of a job. Jobs written before callers were stored (and requests of system actors) have none:
+    /// they keep running as the system on behalf of <see cref="WorkflowJob.RequestedBy"/>.
+    /// </summary>
+    private static WorkflowUser? ActorFrom(JsonNode? node) => node is JsonObject actor
+        ? new WorkflowUser
+        {
+            Id = actor["id"]?.GetValue<string>(),
+            Name = actor["name"]?.GetValue<string>(),
+            Roles = actor["roles"] is JsonArray roles ? [.. roles.Select(r => r?.GetValue<string>()).OfType<string>()] : [],
+        }
+        : null;
+
+    private static string QueuedPayload(JsonObject? input, WorkflowUser user) =>
+        new JsonObject
+        {
+            [QueuedEnvelope] = new JsonObject { ["input"] = input?.DeepClone(), ["actor"] = ActorNode(user) },
+        }.ToJsonString();
+
+    private static (JsonObject? Input, WorkflowUser? Actor) ReadQueuedPayload(WorkflowJob job)
+    {
+        var payload = JsonPath.ParseObject(job.Payload);
+        if (payload.Count == 1 && payload[QueuedEnvelope] is JsonObject queued)
+        {
+            return (queued["input"] is JsonObject { Count: > 0 } input ? input : null, ActorFrom(queued["actor"]));
+        }
+
+        // Format before the envelope: the payload is the input itself.
+        return (payload.Count > 0 ? payload : null, null);
+    }
 
     // ───────────────────────────── queries ─────────────────────────────
 
@@ -799,8 +856,9 @@ public sealed partial class WorkflowEngine(
 
         activity?.SetTag("middt.workflow.instance_id", instanceId.ToString());
 
-        await FindAccessibleAsync(instanceId, workflow, user, cancellationToken);
-        var runs = await LoadAgentRunsAsync(instanceId, cancellationToken);
+        var instance = await FindAccessibleAsync(instanceId, workflow, user, cancellationToken);
+        var loaded = await LoadAgentRunsAsync(instanceId, cancellationToken);
+        List<WorkflowAgentRunModel> runs = [.. VisibleAgentRuns(loaded, registry.Get(instance.WorkflowKey, instance.WorkflowVersion), user) ?? []];
         activity?.SetTag("middt.workflow.result_count", runs.Count);
         return runs;
     }
@@ -1350,7 +1408,7 @@ public sealed partial class WorkflowEngine(
             {
                 // Commit the state now; the task (and the onEntry tasks after it) continue in a job, outside the claim.
                 var job = NewJob(run.Instance, WorkflowJobKind.Task, transitionKey, run.Instance.State, Now,
-                    new JsonObject { ["taskIndex"] = taskIndex }.ToJsonString(), run.User.AuditName);
+                    new JsonObject { ["taskIndex"] = taskIndex, ["actor"] = ActorNode(run.User) }.ToJsonString(), run.User.AuditName);
                 run.NewJobs.Add(job);
                 run.Instance.BackgroundTaskId = job.Id;
                 return;
@@ -1654,8 +1712,10 @@ public sealed partial class WorkflowEngine(
         {
             var selectedKey = run.SelectedTransition;
             run.SelectedTransition = null;
-            var selected = automatic.FirstOrDefault(t => string.Equals(t.Key, selectedKey, StringComparison.OrdinalIgnoreCase))
-                           ?? state.Transitions.FirstOrDefault(t => string.Equals(t.Key, selectedKey, StringComparison.OrdinalIgnoreCase));
+            // A task (e.g. an AI agent) may only pick among the automatic transitions. Manual and event transitions
+            // carry roles, denyRoles (4-eyes) and input checks that only hold for a real caller: a selection must
+            // never run them as an automatic hop.
+            var selected = automatic.FirstOrDefault(t => string.Equals(t.Key, selectedKey, StringComparison.OrdinalIgnoreCase));
             if (selected is not null)
             {
                 return selected;

@@ -237,6 +237,44 @@ public static partial class JsonSchemaValidator
     }
 
     /// <summary>
+    /// True when <paramref name="schema"/> hides or masks at least one field for <paramref name="user"/>
+    /// (<c>x-roles</c> without a matching role, <c>x-mask</c> without an exempt role). Raw copies of the data that
+    /// cannot be projected field by field (agent tool arguments, results) must then be withheld as a whole.
+    /// </summary>
+    public static bool RestrictsFieldsFor(JsonObject? schema, ExpressionUser user)
+    {
+        if (schema is null || user.IsSystem)
+        {
+            return false;
+        }
+
+        static bool AnyRole(JsonNode? roles, ExpressionUser user) => roles is JsonArray array && array
+            .Select(r => r is JsonValue rv && rv.TryGetValue<string>(out var s) ? s : null)
+            .OfType<string>()
+            .Any(user.IsInRole);
+
+        if (schema["properties"] is JsonObject properties)
+        {
+            foreach (var (_, node) in properties)
+            {
+                if (node is not JsonObject property)
+                {
+                    continue;
+                }
+
+                if ((property[RolesKeyword] is JsonArray { Count: > 0 } roles && !AnyRole(roles, user))
+                    || (property[MaskKeyword] is JsonObject mask && !AnyRole(mask["exceptRoles"], user))
+                    || RestrictsFieldsFor(property, user))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return schema["items"] is JsonObject items && RestrictsFieldsFor(items, user);
+    }
+
+    /// <summary>
     /// Clones <paramref name="schema"/> and removes properties whose <c>x-roles</c> exclude <paramref name="user"/>.
     /// </summary>
     public static JsonObject? ProjectSchema(JsonObject? schema, ExpressionUser user)
